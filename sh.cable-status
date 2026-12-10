@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+#
+# sh.cable-status - Detect physical network interfaces and their cable status
+#
+# Uses /sys/class/net to enumerate interfaces and check carrier state.
+# Physical interfaces are identified by the presence of a 'device' symlink
+# (virtual interfaces like veth, docker0, lo, bridges, etc. do not have one).
+#
+
+set -u
+
+SYS_NET="/sys/class/net"
+
+# Colors (disabled if not a tty)
+if [ -t 1 ]; then
+    BOLD=$(tput bold 2>/dev/null || true)
+    RED=$(tput setaf 1 2>/dev/null || true)
+    GREEN=$(tput setaf 2 2>/dev/null || true)
+    YELLOW=$(tput setaf 3 2>/dev/null || true)
+    RESET=$(tput sgr0 2>/dev/null || true)
+else
+    BOLD="" RED="" GREEN="" YELLOW="" RESET=""
+fi
+
+# Verify sysfs net directory exists
+if [ ! -d "$SYS_NET" ]; then
+    echo "Error: $SYS_NET not found. This script requires Linux with sysfs." >&2
+    exit 1
+fi
+
+# Print header
+printf "%-15s %-10s %-10s %-10s %-12s %s\n" \
+    "INTERFACE" "CABLE" "STATE" "SPEED" "MAC" "DRIVER"
+printf "%-15s %-10s %-10s %-10s %-12s %s\n" \
+    "---------" "-----" "-----" "-----" "---" "------"
+
+found_physical=0
+exit_code=0
+
+# Iterate over all interfaces
+for iface_path in "$SYS_NET"/*; do
+    iface=$(basename "$iface_path")
+
+    # Skip the loopback interface
+    [ "$iface" = "lo" ] && continue
+
+    # Physical interface check:
+    # A real NIC has a 'device' symlink pointing into the bus hierarchy.
+    # Virtual interfaces (veth, bridge, tun, docker, bond slaves may vary)
+    # do not have this link.
+    if [ ! -e "$iface_path/device" ]; then
+        continue
+    fi
+
+    found_physical=$((found_physical + 1))
+
+    # Read operational state
+    operstate="unknown"
+    [ -r "$iface_path/operstate" ] && operstate=$(cat "$iface_path/operstate")
+
+    # Read carrier: 1 = cable connected (link up), 0 = no carrier
+    carrier=""
+    if [ -r "$iface_path/carrier" ]; then
+        carrier=$(cat "$iface_path/carrier" 2>/dev/null || echo "?")
+    fi
+
+    # Read speed (in Mbps); may fail when link is down
+    speed=""
+    if [ -r "$iface_path/speed" ]; then
+        speed=$(cat "$iface_path/speed" 2>/dev/null || true)
+    fi
+    if [ -z "$speed" ] || [ "$speed" = "-1" ]; then
+        speed="N/A"
+    else
+        speed="${speed}Mb/s"
+    fi
+
+    # MAC address
+    mac="N/A"
+    [ -r "$iface_path/address" ] && mac=$(cat "$iface_path/address")
+
+    # Driver name (via device/driver symlink)
+    driver="N/A"
+    if [ -L "$iface_path/device/driver" ]; then
+        driver=$(basename "$(readlink -f "$iface_path/device/driver")")
+    fi
+
+    # Determine cable status
+    case "$carrier" in
+        1)
+            cable_status="${GREEN}connected${RESET}"
+            ;;
+        0)
+            cable_status="${RED}disconnected${RESET}"
+            exit_code=1
+            ;;
+        *)
+            cable_status="${YELLOW}unknown${RESET}"
+            ;;
+    esac
+
+    printf "%-15s %-19s %-10s %-10s %-17s %s\n" \
+        "$iface" "$cable_status" "$operstate" "$speed" "$mac" "$driver"
+done
+
+echo
+if [ "$found_physical" -eq 0 ]; then
+    echo "${YELLOW}No physical network interfaces detected.${RESET}"
+    exit 2
+fi
+
+echo "Scanned $found_physical physical interface(s)."
+
+# Exit 0 if all cables connected, 1 if any disconnected
+exit "$exit_code"
