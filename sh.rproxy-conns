@@ -7,7 +7,7 @@ INTERVAL=1
 
 usage() {
   cat <<'EOF'
-Usage: apache-proxy-conns.sh [options]
+Usage: sh.rproxy-conns [options]
 
 Options:
   -l, --list           List established connections with process info (default)
