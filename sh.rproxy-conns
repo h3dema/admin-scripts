@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PORTS="80,7777,8888,21"
+MODE="list"
+INTERVAL=1
+
+usage() {
+  cat <<'EOF'
+Usage: apache-proxy-conns.sh [options]
+
+Options:
+  -l, --list           List established connections with process info (default)
+  -c, --count          Print total established connection count
+  -p, --by-port        Group connections by local port
+  -i, --top-ips        Group connections by remote peer IP
+  -w, --watch [SEC]    Refresh live view every SEC seconds (default: 1)
+  -P, --ports LIST     Comma-separated ports (default: 80,7777,8888,21)
+  -h, --help           Show this help
+
+Examples:
+  sh.rproxy-conns -c
+  sh.rproxy-conns -p -i
+  sh.rproxy-conns -w 2 -p
+EOF
+}
+
+build_filter() {
+  local IFS=','
+  local port_arr=($PORTS)
+  local expr=""
+  local p
+
+  for p in "${port_arr[@]}"; do
+    p="${p// /}"
+    [[ -z "$p" ]] && continue
+    if [[ -n "$expr" ]]; then
+      expr+=" or "
+    fi
+    expr+="sport = :${p} or dport = :${p}"
+  done
+
+  printf '%s' "$expr"
+}
+
+run_once() {
+  local mode="$1"
+  local filter
+  filter="$(build_filter)"
+
+  case "$mode" in
+    list)
+      ss -tnp state established "( $filter )"
+      ;;
+    count)
+      ss -tn state established "( $filter )" | tail -n +2 | wc -l
+      ;;
+    by-port)
+      ss -tn state established "( $filter )" \
+        | tail -n +2 \
+        | awk '{print $4}' \
+        | sed -E 's/.*:([0-9]+)$/\1/' \
+        | sort | uniq -c | sort -nr
+      ;;
+    top-ips)
+      ss -tn state established "( $filter )" \
+        | tail -n +2 \
+        | awk '{print $5}' \
+        | sed -E 's/^(.*):[0-9]+$/\1/' \
+        | sort | uniq -c | sort -nr
+      ;;
+  esac
+}
+
+MODES=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -l|--list)
+      MODES+=("list")
+      shift
+      ;;
+    -c|--count)
+      MODES+=("count")
+      shift
+      ;;
+    -p|--by-port)
+      MODES+=("by-port")
+      shift
+      ;;
+    -i|--top-ips)
+      MODES+=("top-ips")
+      shift
+      ;;
+    -w|--watch)
+      MODES+=("watch")
+      if [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]]; then
+        INTERVAL="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    -P|--ports)
+      PORTS="${2:?--ports requires a value}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+[[ ${#MODES[@]} -eq 0 ]] && MODES=("list")
+
+WATCH=false
+for m in "${MODES[@]}"; do
+  [[ "$m" == "watch" ]] && WATCH=true
+done
+
+print_report() {
+  local m
+  for m in "${MODES[@]}"; do
+    [[ "$m" == "watch" ]] && continue
+    if [[ ${#MODES[@]} -gt 1 ]]; then
+      echo "=== ${m} (ports: ${PORTS}) ==="
+    fi
+    run_once "$m"
+  done
+}
+
+if [[ "$WATCH" == true ]]; then
+  # If only -w was passed, default the watched view to by-port
+  if [[ ${#MODES[@]} -eq 1 ]]; then
+    MODES=("by-port")
+  fi
+  while true; do
+    clear
+    date
+    print_report
+    sleep "$INTERVAL"
+  done
+else
+  print_report
+fi
